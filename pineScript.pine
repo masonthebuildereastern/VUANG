@@ -1,0 +1,256 @@
+// ══════════════════════════════════════════════════════════════════════════════
+// VUANG — Ichimoku Chikou Monitor
+// Pine Script v5
+//
+// Apply to: BTCUSDT.P (Binance perpetual futures)
+// Timeframe: Set per alert (1D, 3D, 6D, 9D, 1W, 1M)
+//
+// Settings: Tenkan=20, Kijun=60, SenkouB=120, ChikouShift=60
+// Pulls BTC.D and ES1! states via request.security()
+// Fires webhook on every bar close with full JSON payload
+// ══════════════════════════════════════════════════════════════════════════════
+
+//@version=5
+indicator(title="VUANG Ichimoku Monitor", overlay=true, max_bars_back=500)
+
+// ── Inputs ────────────────────────────────────────────────────────────────────
+
+tenkanPeriod  = input.int(20,  title="Tenkan Period",   minval=1)
+kijunPeriod   = input.int(60,  title="Kijun Period",    minval=1)
+senkouBPeriod = input.int(120, title="Senkou B Period", minval=1)
+chikouShift   = input.int(60,  title="Chikou Shift",    minval=1)
+webhookSecret = input.string("YOUR_TRADINGVIEW_SECRET", title="Webhook Secret", confirm=false)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ICHIMOKU CORE FUNCTIONS
+// ══════════════════════════════════════════════════════════════════════════════
+
+// Donchian midpoint
+donchianMid(len) =>
+    (ta.highest(high, len) + ta.lowest(low, len)) / 2
+
+// ── BTCUSDT.P (main chart) ────────────────────────────────────────────────────
+
+btc_tenkan  = donchianMid(tenkanPeriod)
+btc_kijun   = donchianMid(kijunPeriod)
+btc_senkouA = (btc_tenkan + btc_kijun) / 2
+btc_senkouB = donchianMid(senkouBPeriod)
+
+// Chikou = current close, plotted chikouShift periods back
+// For webhook: we compare close vs price[chikouShift] and cloud[chikouShift]
+btc_chikou  = close
+
+// Cloud at chikou position (historical) = cloud from chikouShift bars ago
+btc_cloudA_hist = btc_senkouA[chikouShift]
+btc_cloudB_hist = btc_senkouB[chikouShift]
+btc_cloud_top_hist    = math.max(btc_cloudA_hist, btc_cloudB_hist)
+btc_cloud_bottom_hist = math.min(btc_cloudA_hist, btc_cloudB_hist)
+
+// Price at chikou position
+btc_price_hist = close[chikouShift]
+
+// Chikou vs price
+btc_chikou_vs_price = close > btc_price_hist ? "above" :
+                      close < btc_price_hist ? "below" : "at"
+
+// Chikou vs cloud
+btc_chikou_vs_cloud = close > btc_cloud_top_hist    ? "above" :
+                      close < btc_cloud_bottom_hist  ? "below" : "inside"
+
+// Kijun slope
+btc_kijun_slope = btc_kijun > btc_kijun[3] ? "rising" :
+                  btc_kijun < btc_kijun[3] ? "falling" : "flat"
+
+// TK relationship
+btc_tk = btc_tenkan > btc_kijun ? "bull" :
+         btc_tenkan < btc_kijun ? "bear" : "neutral"
+
+// ══════════════════════════════════════════════════════════════════════════════
+// BTC DOMINANCE (BTC.D)
+// ══════════════════════════════════════════════════════════════════════════════
+
+// Fetch BTC.D OHLCV on the same timeframe
+[btcd_open, btcd_high, btcd_low, btcd_close] = request.security(
+     "BTC.D",
+     timeframe.period,
+     [open, high, low, close],
+     lookahead=barmerge.lookahead_off
+ )
+
+// Compute Ichimoku on BTC.D
+btcd_tenkan_val  = request.security("BTC.D", timeframe.period,
+     (ta.highest(high, tenkanPeriod) + ta.lowest(low, tenkanPeriod)) / 2,
+     lookahead=barmerge.lookahead_off)
+btcd_kijun_val   = request.security("BTC.D", timeframe.period,
+     (ta.highest(high, kijunPeriod) + ta.lowest(low, kijunPeriod)) / 2,
+     lookahead=barmerge.lookahead_off)
+btcd_senkouA_val = (btcd_tenkan_val + btcd_kijun_val) / 2
+btcd_senkouB_val = request.security("BTC.D", timeframe.period,
+     (ta.highest(high, senkouBPeriod) + ta.lowest(low, senkouBPeriod)) / 2,
+     lookahead=barmerge.lookahead_off)
+
+btcd_cloudA_hist  = btcd_senkouA_val[chikouShift]
+btcd_cloudB_hist  = btcd_senkouB_val[chikouShift]
+btcd_cloud_top    = math.max(btcd_cloudA_hist, btcd_cloudB_hist)
+btcd_cloud_bottom = math.min(btcd_cloudA_hist, btcd_cloudB_hist)
+btcd_price_hist   = btcd_close[chikouShift]
+
+btcd_chikou_vs_price = btcd_close > btcd_price_hist  ? "above" :
+                       btcd_close < btcd_price_hist  ? "below" : "at"
+btcd_chikou_vs_cloud = btcd_close > btcd_cloud_top   ? "above" :
+                       btcd_close < btcd_cloud_bottom ? "below" : "inside"
+btcd_tk              = btcd_tenkan_val > btcd_kijun_val ? "bull" :
+                       btcd_tenkan_val < btcd_kijun_val ? "bear" : "neutral"
+btcd_kijun_slope_str = btcd_kijun_val > btcd_kijun_val[3] ? "rising" :
+                       btcd_kijun_val < btcd_kijun_val[3] ? "falling" : "flat"
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ES1! (S&P 500 Futures)
+// ══════════════════════════════════════════════════════════════════════════════
+
+es_tenkan_val  = request.security("ES1!", timeframe.period,
+     (ta.highest(high, tenkanPeriod) + ta.lowest(low, tenkanPeriod)) / 2,
+     lookahead=barmerge.lookahead_off)
+es_kijun_val   = request.security("ES1!", timeframe.period,
+     (ta.highest(high, kijunPeriod) + ta.lowest(low, kijunPeriod)) / 2,
+     lookahead=barmerge.lookahead_off)
+es_senkouA_val = (es_tenkan_val + es_kijun_val) / 2
+es_senkouB_val = request.security("ES1!", timeframe.period,
+     (ta.highest(high, senkouBPeriod) + ta.lowest(low, senkouBPeriod)) / 2,
+     lookahead=barmerge.lookahead_off)
+
+es_close_val = request.security("ES1!", timeframe.period,
+     close, lookahead=barmerge.lookahead_off)
+
+es_cloudA_hist  = es_senkouA_val[chikouShift]
+es_cloudB_hist  = es_senkouB_val[chikouShift]
+es_cloud_top    = math.max(es_cloudA_hist, es_cloudB_hist)
+es_cloud_bottom = math.min(es_cloudA_hist, es_cloudB_hist)
+es_price_hist   = es_close_val[chikouShift]
+
+es_chikou_vs_price = es_close_val > es_price_hist  ? "above" :
+                     es_close_val < es_price_hist  ? "below" : "at"
+es_chikou_vs_cloud = es_close_val > es_cloud_top   ? "above" :
+                     es_close_val < es_cloud_bottom ? "below" : "inside"
+es_tk              = es_tenkan_val > es_kijun_val ? "bull" :
+                     es_tenkan_val < es_kijun_val ? "bear" : "neutral"
+es_kijun_slope_str = es_kijun_val > es_kijun_val[3] ? "rising" :
+                     es_kijun_val < es_kijun_val[3] ? "falling" : "flat"
+
+// ══════════════════════════════════════════════════════════════════════════════
+// CHART DISPLAY
+// ══════════════════════════════════════════════════════════════════════════════
+
+// Tenkan-sen (blue)
+plot(btc_tenkan, color=color.new(color.blue, 0),   linewidth=1, title="Tenkan-sen")
+// Kijun-sen (red)
+plot(btc_kijun,  color=color.new(color.red, 0),    linewidth=2, title="Kijun-sen")
+// Chikou Span (purple, shifted back)
+plot(btc_chikou, color=color.new(color.purple, 0), linewidth=1, offset=-chikouShift, title="Chikou Span")
+// Senkou Span A (green, shifted forward)
+senkouAPlot = plot(btc_senkouA, color=color.new(color.green, 0), linewidth=1, offset=chikouShift, title="Senkou A")
+// Senkou Span B (red, shifted forward)
+senkouBPlot = plot(btc_senkouB, color=color.new(color.red, 0),   linewidth=1, offset=chikouShift, title="Senkou B")
+// Cloud fill
+fill(senkouAPlot, senkouBPlot,
+     color = btc_senkouA >= btc_senkouB
+         ? color.new(color.green, 85)
+         : color.new(color.red, 85),
+     title="Cloud")
+
+// ══════════════════════════════════════════════════════════════════════════════
+// WEBHOOK ALERT
+// Build JSON payload and fire on every bar close
+// ══════════════════════════════════════════════════════════════════════════════
+
+// Convert floats to string with fixed decimals for JSON
+f2s(v) => str.tostring(math.round(v, 2))
+
+// Build JSON payload
+// NOTE: TradingView alert messages have a 4000-char limit.
+// All fields are included; for very long strings, trim non-essential fields.
+jsonPayload =
+    '{"secret":"'         + webhookSecret                     + '",' +
+    '"ticker":"'          + syminfo.ticker                     + '",' +
+    '"timeframe":"'       + timeframe.period                   + '",' +
+    '"close":'            + f2s(close)                        + ','  +
+    '"high":'             + f2s(high)                         + ','  +
+    '"low":'              + f2s(low)                          + ','  +
+    '"volume":'           + f2s(volume)                       + ','  +
+    '"chikou":'           + f2s(btc_chikou)                   + ','  +
+    '"kijun":'            + f2s(btc_kijun)                    + ','  +
+    '"tenkan":'           + f2s(btc_tenkan)                   + ','  +
+    '"senkou_a":'         + f2s(btc_senkouA)                  + ','  +
+    '"senkou_b":'         + f2s(btc_senkouB)                  + ','  +
+    '"btcd_chikou_vs_price":"' + btcd_chikou_vs_price         + '",' +
+    '"btcd_chikou_vs_cloud":"' + btcd_chikou_vs_cloud         + '",' +
+    '"btcd_tk":"'         + btcd_tk                           + '",' +
+    '"btcd_kijun_slope":"' + btcd_kijun_slope_str             + '",' +
+    '"es1_chikou_vs_price":"' + es_chikou_vs_price            + '",' +
+    '"es1_chikou_vs_cloud":"' + es_chikou_vs_cloud            + '",' +
+    '"es1_tk":"'          + es_tk                             + '",' +
+    '"es1_kijun_slope":"' + es_kijun_slope_str                + '"}'
+
+// Alert condition: fires on every bar close
+alertcondition(true, title="VUANG Webhook", message=jsonPayload)
+
+// ── Alert Instructions ────────────────────────────────────────────────────────
+// 1. In TradingView: Create Alert → Condition: "VUANG Webhook"
+// 2. Alert name: VUANG [TF] (e.g. VUANG 1D)
+// 3. Webhook URL: https://your-vercel-url.vercel.app/webhook
+// 4. Message: {{strategy.order.alert_message}}  ← select "Webhook URL" option
+//    Actually: leave message as-is — the alertcondition message IS the payload
+// 5. Set "Once Per Bar Close" frequency
+// 6. Repeat for each timeframe: 1D, 3D, 6D, 9D, 1W, 1M
+
+// ── Visual Indicators ─────────────────────────────────────────────────────────
+
+// Signal dots on Chikou comparison
+chikouAbove = close > btc_price_hist and close > btc_cloud_top_hist
+chikouBelow = close < btc_price_hist and close < btc_cloud_bottom_hist
+
+plotshape(chikouAbove, title="Chikou Above", style=shape.circle,
+          location=location.belowbar, color=color.new(color.green, 30), size=size.tiny)
+plotshape(chikouBelow, title="Chikou Below", style=shape.circle,
+          location=location.abovebar, color=color.new(color.red, 30), size=size.tiny)
+
+// ── Dashboard table ───────────────────────────────────────────────────────────
+var table dashboard = table.new(position.top_right, 2, 8,
+     bgcolor=color.new(color.black, 70), border_color=color.gray, border_width=1)
+
+if barstate.islast
+    table.cell(dashboard, 0, 0, "VUANG", text_color=color.white, text_size=size.small)
+    table.cell(dashboard, 1, 0, timeframe.period, text_color=color.yellow, text_size=size.small)
+
+    table.cell(dashboard, 0, 1, "BTC Chikou/Price", text_color=color.gray, text_size=size.tiny)
+    table.cell(dashboard, 1, 1, btc_chikou_vs_price,
+         text_color = btc_chikou_vs_price == "above" ? color.green : btc_chikou_vs_price == "below" ? color.red : color.gray,
+         text_size=size.tiny)
+
+    table.cell(dashboard, 0, 2, "BTC Chikou/Cloud", text_color=color.gray, text_size=size.tiny)
+    table.cell(dashboard, 1, 2, btc_chikou_vs_cloud,
+         text_color = btc_chikou_vs_cloud == "above" ? color.green : btc_chikou_vs_cloud == "below" ? color.red : color.yellow,
+         text_size=size.tiny)
+
+    table.cell(dashboard, 0, 3, "BTC TK", text_color=color.gray, text_size=size.tiny)
+    table.cell(dashboard, 1, 3, btc_tk,
+         text_color = btc_tk == "bull" ? color.green : btc_tk == "bear" ? color.red : color.gray,
+         text_size=size.tiny)
+
+    table.cell(dashboard, 0, 4, "BTC.D Chikou", text_color=color.gray, text_size=size.tiny)
+    table.cell(dashboard, 1, 4, btcd_chikou_vs_price,
+         text_color = btcd_chikou_vs_price == "above" ? color.green : btcd_chikou_vs_price == "below" ? color.red : color.gray,
+         text_size=size.tiny)
+
+    table.cell(dashboard, 0, 5, "ES1! Chikou", text_color=color.gray, text_size=size.tiny)
+    table.cell(dashboard, 1, 5, es_chikou_vs_price,
+         text_color = es_chikou_vs_price == "above" ? color.green : es_chikou_vs_price == "below" ? color.red : color.gray,
+         text_size=size.tiny)
+
+    table.cell(dashboard, 0, 6, "Kijun Slope", text_color=color.gray, text_size=size.tiny)
+    table.cell(dashboard, 1, 6, btc_kijun_slope,
+         text_color = btc_kijun_slope == "rising" ? color.green : btc_kijun_slope == "falling" ? color.red : color.orange,
+         text_size=size.tiny)
+
+    table.cell(dashboard, 0, 7, "Kijun $", text_color=color.gray, text_size=size.tiny)
+    table.cell(dashboard, 1, 7, f2s(btc_kijun), text_color=color.white, text_size=size.tiny)
